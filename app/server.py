@@ -24,6 +24,7 @@ from app.network_media import (
     task_id_for,
     yt_dlp_path,
 )
+from app.highlights import DEFAULT_HIGHLIGHT_PROMPT, HighlightManager, MAX_PROMPT_CHARS, normalized_prompt
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +44,7 @@ DEFAULT_SETTINGS = {
     "obsidian_vault": "",
     "obsidian_subdir": "",
     "network_download_dir": str(Path.home() / "Movies" / "Quiet Transcript"),
+    "highlight_prompt": DEFAULT_HIGHLIGHT_PROMPT,
 }
 SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -78,6 +80,7 @@ def validate_settings(value: Dict[str, Any]) -> Dict[str, Any]:
     vault = str(value.get("obsidian_vault", "")).strip()
     subdir = str(value.get("obsidian_subdir", "")).strip().strip("/")
     download_dir = str(value.get("network_download_dir", "")).strip()
+    highlight_prompt = normalized_prompt(value.get("highlight_prompt"))
     if provider not in {"gemini", "ollama"}:
         raise ValueError("模型提供方仅支持 Gemini 或 Ollama")
     if model not in GEMINI_MODELS:
@@ -106,6 +109,7 @@ def validate_settings(value: Dict[str, Any]) -> Dict[str, Any]:
         "obsidian_vault": vault,
         "obsidian_subdir": subdir,
         "network_download_dir": str(download_path),
+        "highlight_prompt": highlight_prompt,
     }
 
 
@@ -267,6 +271,7 @@ class SettingsPayload(BaseModel):
     obsidian_vault: str = ""
     obsidian_subdir: str = ""
     network_download_dir: str
+    highlight_prompt: str = DEFAULT_HIGHLIGHT_PROMPT
 
 
 class KeyPayload(BaseModel):
@@ -284,6 +289,14 @@ class NetworkInspectPayload(BaseModel):
 class NetworkTaskPayload(BaseModel):
     media: Dict[str, Any]
     mode: str = "transcribe_only"
+
+
+class HighlightExportPayload(BaseModel):
+    candidate_ids: list[str]
+
+
+class HighlightRevealPayload(BaseModel):
+    candidate_id: str = ""
 
 
 class LocalTask:
@@ -664,6 +677,7 @@ class TaskManager:
 
 
 manager = TaskManager()
+highlight_manager = HighlightManager(PROJECT_ROOT)
 app = FastAPI(title="Local Video Transcriber", docs_url=None, redoc_url=None)
 
 
@@ -784,6 +798,8 @@ def settings_response() -> Dict[str, Any]:
     result = load_settings()
     result["gemini_key_configured"] = key_is_configured()
     result["gemini_models"] = GEMINI_MODELS
+    result["highlight_prompt_default"] = DEFAULT_HIGHLIGHT_PROMPT
+    result["highlight_prompt_is_builtin"] = result["highlight_prompt"].strip() == DEFAULT_HIGHLIGHT_PROMPT.strip()
     try:
         yt_dlp_path()
         version_path = PROJECT_ROOT / "tools" / "yt-dlp.version"
@@ -986,6 +1002,118 @@ def history_cover(record_id: str):
 def locate_history_markdown(record_id: str) -> Path:
     output_dir, _ = load_history_transcript(record_id)
     return ensure_history_markdown(output_dir)
+
+
+def highlight_output_dir(kind: str, record_id: str) -> Path:
+    if kind == "task":
+        task = manager.get_current()
+        if not task or task.id != record_id:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return task.output_dir
+    return history_output_dir(record_id)
+
+
+def require_idle_for_highlights() -> None:
+    task = manager.get_current()
+    if task and task.status in {"queued", "running"}:
+        raise HTTPException(status_code=409, detail="转写任务正在运行，完成后再寻找或导出爆点切片。")
+
+
+def highlight_api(kind: str, record_id: str) -> Dict[str, Any]:
+    return highlight_manager.public(highlight_output_dir(kind, record_id))
+
+
+def start_highlight_generation(kind: str, record_id: str) -> Dict[str, Any]:
+    require_idle_for_highlights()
+    output_dir = highlight_output_dir(kind, record_id)
+    settings = load_settings()
+    try:
+        api_key = read_api_key() if settings["provider"] == "gemini" else ""
+        highlight_manager.generate(output_dir, settings, api_key)
+    except RuntimeError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return highlight_manager.public(output_dir)
+
+
+def start_highlight_export(kind: str, record_id: str, payload: HighlightExportPayload) -> Dict[str, Any]:
+    require_idle_for_highlights()
+    output_dir = highlight_output_dir(kind, record_id)
+    try:
+        highlight_manager.export(output_dir, payload.candidate_ids)
+    except RuntimeError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return highlight_manager.public(output_dir)
+
+
+def highlight_clip_path(kind: str, record_id: str, candidate_id: str) -> Path:
+    output_dir = highlight_output_dir(kind, record_id)
+    for candidate in highlight_manager.public(output_dir).get("candidates", []):
+        if candidate.get("id") == candidate_id:
+            filename = candidate.get("export", {}).get("filename", "")
+            path = output_dir / "clips" / filename
+            if filename and path.is_file() and path.resolve().parent == (output_dir / "clips").resolve():
+                return path
+    raise HTTPException(status_code=404, detail="切片不存在")
+
+
+@app.get("/api/tasks/{task_id}/highlights")
+def task_highlights(task_id: str):
+    return highlight_api("task", task_id)
+
+
+@app.post("/api/tasks/{task_id}/highlights/generate")
+def generate_task_highlights(task_id: str):
+    return start_highlight_generation("task", task_id)
+
+
+@app.post("/api/tasks/{task_id}/highlights/export")
+def export_task_highlights(task_id: str, payload: HighlightExportPayload):
+    return start_highlight_export("task", task_id, payload)
+
+
+@app.get("/api/tasks/{task_id}/highlights/clips/{candidate_id}")
+def download_task_highlight(task_id: str, candidate_id: str):
+    path = highlight_clip_path("task", task_id, candidate_id)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+@app.post("/api/tasks/{task_id}/highlights/reveal")
+def reveal_task_highlights(task_id: str, payload: HighlightRevealPayload):
+    path = highlight_clip_path("task", task_id, payload.candidate_id) if payload.candidate_id else highlight_output_dir("task", task_id) / "clips"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="切片文件夹不存在")
+    subprocess.run(["open", "-R", str(path)] if path.is_file() else ["open", str(path)], check=False)
+    return {"ok": True}
+
+
+@app.get("/api/history/{record_id}/highlights")
+def history_highlights(record_id: str):
+    return highlight_api("history", record_id)
+
+
+@app.post("/api/history/{record_id}/highlights/generate")
+def generate_history_highlights(record_id: str):
+    return start_highlight_generation("history", record_id)
+
+
+@app.post("/api/history/{record_id}/highlights/export")
+def export_history_highlights(record_id: str, payload: HighlightExportPayload):
+    return start_highlight_export("history", record_id, payload)
+
+
+@app.get("/api/history/{record_id}/highlights/clips/{candidate_id}")
+def download_history_highlight(record_id: str, candidate_id: str):
+    path = highlight_clip_path("history", record_id, candidate_id)
+    return FileResponse(path, media_type="video/mp4", filename=path.name)
+
+
+@app.post("/api/history/{record_id}/highlights/reveal")
+def reveal_history_highlights(record_id: str, payload: HighlightRevealPayload):
+    path = highlight_clip_path("history", record_id, payload.candidate_id) if payload.candidate_id else highlight_output_dir("history", record_id) / "clips"
+    if not path.exists():
+        raise HTTPException(status_code=404, detail="切片文件夹不存在")
+    subprocess.run(["open", "-R", str(path)] if path.is_file() else ["open", str(path)], check=False)
+    return {"ok": True}
 
 
 @app.get("/api/history/{record_id}/markdown")

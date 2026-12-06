@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-默认流程由 Gemini 2.5 Flash 负责英文翻译、中文润色、总标题和章节标题；Whisper 原始 JSON、时间轴与验证仍保留在本机。浏览器工作台支持选择本地视频，或粘贴 YouTube、B站、抖音的公开单视频链接，随后统一查看下载、识别和整理进度，并预览、下载、复制或导入 Markdown 到 Obsidian。
+默认流程由 Gemini 2.5 Flash 负责英文翻译、中文润色、总标题和章节标题；Whisper 原始 JSON、时间轴与验证仍保留在本机。浏览器工作台支持选择本地视频，或粘贴 YouTube、B站、抖音的公开单视频链接，随后统一查看下载、识别和整理进度，并预览、下载、复制或导入 Markdown 到 Obsidian。已完成的视频还可在阅读页寻找字幕语义上的“爆点候选”，选择后由本机 ffmpeg 导出独立 MP4 切片；筛选标准可在设置页编辑，原视频保持只读。
 
 输入视频位于项目外部，例如 `/path/to/video.mp4`。
 
@@ -62,6 +62,8 @@ TRANSCRIPT_PROVIDER=ollama ./scripts/transcribe-video.sh '/path/to/video.mp4'
 ```
 
 每次任务的时间轴证据位于 `outputs/<video-name>/transcript.final.json`；阅读与导入交付物为从它生成的 `transcript.final.md`。Whisper 原始 JSON 仅作为 `work/` 中的中间证据保留。旧版 SRT 字幕仍在输出目录中，仅用于回退。
+
+爆点候选只分析字幕文本，不分析画面、表情、音乐或镜头语言。系统保存候选判断所用的提示词、来源范围和导出状态到 `outputs/<video-name>/highlights.json`，切片写入同目录的 `clips/`；网络视频只有选择“保留原视频”后才能导出切片。
 
 升级后的流程会复用已有有效 WAV 和 Whisper JSON，避免重复执行 ASR。首次 Gemini 成功写入前，现有 Qwen 最终 JSON 会备份为 `transcript.qwen.json`；Gemini 候选结果通过完整校验后才原子替换 `transcript.final.json`。现有 SRT 脚本在迁移阶段保留作为回退，不再作为默认输出路径。
 

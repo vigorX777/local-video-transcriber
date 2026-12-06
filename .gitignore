@@ -16,6 +16,8 @@ design-qa.md
 
 models/*
 outputs/*
+output/
+tmp/
 work/*
 tools/*
 
